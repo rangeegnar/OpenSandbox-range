@@ -5136,6 +5136,44 @@ class TestDockerVolumeValidation:
         assert service._ossfs_mount_ref_counts[mount_key] == 1
         mock_run.assert_not_called()
 
+    def test_restore_immediate_expiration_releases_one_shared_ossfs_ref(self, mock_docker):
+        mount_key = "/mnt/ossfs/bucket-test-3/task-001"
+        mount_labels = {SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount_key])}
+        expires_at = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        expiring = _mock_container(
+            "a", extra_labels={**mount_labels, SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat()}
+        )
+        manual = _mock_container(
+            "b", extra_labels={**mount_labels, SANDBOX_MANUAL_CLEANUP_LABEL: "true"}
+        )
+        containers = mock_docker.from_env.return_value.containers
+        containers.list.side_effect = lambda **kw: [] if "filters" in kw else [expiring, manual]
+        containers.get.side_effect = {"sandbox-a": expiring, "sandbox-b": manual}.__getitem__
+
+        # The deadline can pass before start() returns to the restore loop.
+        class ImmediateTimer(threading.Timer):
+            def start(self):
+                clock.now.return_value = expires_at
+                self.interval = 0
+                self.run()
+
+        with (
+            patch.object(docker_service, "datetime", wraps=datetime) as clock,
+            patch.object(docker_service, "Timer", ImmediateTimer),
+            patch("os.path.ismount", return_value=True),
+            patch.object(DockerSandboxService, "_unmount_ossfs_path") as unmount,
+        ):
+            clock.now.return_value = expires_at - timedelta(seconds=1)
+            service = DockerSandboxService(config=_app_config())
+
+            expiring.remove.assert_called_once_with(force=True)
+            assert service._ossfs_mount_ref_counts[mount_key] == 1
+            unmount.assert_not_called()
+
+            service.delete_sandbox("b")
+            assert mount_key not in service._ossfs_mount_ref_counts
+            unmount.assert_called_once_with(mount_key)
+
     def test_restore_manual_cleanup_sandbox_rebuilds_ossfs_refs(self, mock_docker):
         mount_key = "/mnt/ossfs/bucket-manual/data"
         container = MagicMock()
